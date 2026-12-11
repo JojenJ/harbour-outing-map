@@ -152,7 +152,7 @@ const rows = [
 ['湾区之光摩天轮','深圳','宝安 · 欢乐港湾',113.886,22.551,'临海的摩天轮，适合看海湾夜景和拍照。','海滨夜景 · 拍照',[2,0,0,2,0],'bay'],
 ['南头古城','深圳','南山 · 南头',113.923,22.546,'老城门、街巷和小店聚在一起，既有历史建筑，也有街头小吃。','古城 · 逛小店',[3,1,1,2,1],'culture'],
 ['海上世界','深圳','南山 · 蛇口',113.914,22.486,'以明华轮为地标的滨海街区，海景和餐饮是这里的特色。','港口 · 聚餐',[1,1,0,2,1],'culture'],
-['深圳图书馆北馆','深圳','龙华 · 红山',114.016,22.624,'藏书和开放阅读空间是这里的主角，适合安静看书。','阅读 · 室内',[0,2,0,0,0],'books'],
+['深圳图书馆北馆','深圳','龙华 · 红山',114.016,22.624,'馆内有藏书和开放阅读区。','阅读 · 室内',[0,2,0,0,0],'books'],
 ['莲花山公园','深圳','福田 · 莲花山',114.057,22.555,'有林荫路、草坪和山顶视野，能看到福田的城市天际线。','山景 · 散步',[2,0,2,1,1],'walk'],
 ['仙湖植物园','深圳','罗湖 · 莲塘',114.168,22.579,'湖景和专类植物园适合观察植物，也适合拍照。','植物 · 摄影',[2,2,2,0,2],'fern'],
 ['东门老街','深圳','罗湖 · 东门',114.124,22.548,'热闹的商业步行街，特色是街头小吃和沿街店铺。','小吃 · 街头',[1,1,1,2,0],'walk'],
@@ -187,11 +187,11 @@ const routeRows = [
   'M+ · 参观指南','https://www.mplus.org.hk/sc/plan-your-visit/'],
  ['tsutaya','深圳','福田 · 下沙','中洲湾茑屋书店',114.027,22.527,1,
   [1,1,[1,3]],[2,2],
-  '艺术画册、文具和设计小物是这家书店的看点，适合喜欢翻书和逛店的人。',
+  '书店里有艺术画册、文具和设计小物。',
   '茑屋 · 中洲湾门店介绍','https://www.ccc.co.jp/zh-cn/news/press/20221221_004647.html'],
  ['eslite','香港','铜锣湾','希慎广场诚品',114.184,22.280,1,
   [1,2,[1,3]],[2,2],
-  '希慎广场里的多层书店，书籍和文具选择丰富，周边商圈也很热闹。',
+  '位于希慎广场，几个楼层分设书籍和文具区。',
   '诚品 · 铜锣湾店','https://meet.eslite.com/hk/sc/store/20180220035'],
  ['banana','深圳','南山 · 后海','后海汇香蕉攀岩',113.941,22.520,2,
   [2,1,[2]],[0,0],
@@ -211,7 +211,7 @@ const routeRows = [
   'PowerPlay Arena · 游玩资料','https://hk.trip.com/guide/attraction/powerplay+arena.html'],
  ['qianyan','深圳','南山 · 深圳湾','深圳湾万象城前檐书店',113.944,22.505,4,
   [0,0,[3,1]],[2,1],
-  '深圳湾万象城里的书店，画册和阅读空间适合喜欢安静的人。',
+  '位于深圳湾万象城，店内有画册和阅读区。',
   '深圳新闻网 · 前檐书店','https://www.sznews.com/news/content/2022-12/12/content_25513632.htm'],
  ['hkmoa','香港','尖沙咀','香港艺术馆',114.172,22.294,4,
   [0,0,[3,0]],[2,2],
@@ -321,11 +321,25 @@ function persist(){try{localStorage.setItem(storageKey,JSON.stringify(state))}ca
 const explicit=a=>valid(a)&&a.some(v=>v!==flexible&&v!==unsure);
 const hostPreset=()=>valid(state.answers[0])&&!explicit(state.answers[0]);
 const hostFavourites=new Set(['p19','banana','attic']);
+// These venues focus on books or design shops, but their names need not say so.
+const designShops=new Set(['eslite','p16','p23']);
+function lowerHostInterest(p){
+ return designShops.has(p.id)||/书店|書店|书屋|書屋|书局|書局|书城|書城|文创|文創|图书馆|圖書館/.test(p.name);
+}
+function hostInterestLabel(value){
+ if(value<0.5)return '较低';
+ return value>0.5?'略高':'中等';
+}
 function score(p,who){
- if(who===0&&hostPreset())return hostFavourites.has(p.id) ? 0.60 : 0.50;
+ if(who===0&&valid(state.answers[0])){
+  if(lowerHostInterest(p))return hostPreset()?0.35:Math.max(0,recommendation(p,state.answers[0])-0.15);
+  if(hostPreset())return hostFavourites.has(p.id)?0.60:0.50;
+ }
  return recommendation(p,state.answers[who]);
 }
+const awaitingGuest=()=>valid(state.answers[0])&&!valid(state.answers[1]);
 function joint(p){
+ if(awaitingGuest())return combineScores(score(p,0),baseScore(p));
  if(!state.answers.every(valid))return baseScore(p);
  if(hostPreset())return combineScores(score(p,0),score(p,1));
  if(!explicit(state.answers[1]))return score(p,0);
@@ -334,6 +348,7 @@ function joint(p){
 const current=p=>state.mode===2?joint(p):score(p,state.mode);
 const hasPreferences=()=>state.mode===2?state.answers.every(valid):valid(state.answers[state.mode]);
 function usingBaseline(){
+ if(state.mode===2&&awaitingGuest())return false;
  if(!hasPreferences())return true;
  if(state.mode===0||state.mode===2)return false;
  return !explicit(state.answers[1]);
@@ -478,7 +493,7 @@ function directory(){
  const filtered=pool.filter(p=>activeFilter==='全部'||p.city===activeFilter).sort((a,b)=>current(b)-current(a));
  const tabs='<div class="list-tabs">'+[['main','精选地点'],['all','全部地点']].map(([id,n])=>'<button data-listing="'+id+'" aria-pressed="'+(listing===id)+'">'+n+'</button>').join('')+'</div>';
  const cities='<div class="segments">'+['全部','深圳','香港'].map(s=>'<button class="'+(activeFilter===s?'selected':'')+'" data-filter="'+s+'">'+s+'</button>').join('')+'</div>';
- const note=usingBaseline()?'基础推荐综合考虑参与难度和停留的灵活度。':(state.mode===2?'按两人的出游偏好排序。':'按'+names[state.mode]+'的出游偏好排序。');
+ const note=state.mode===2&&awaitingGuest()?'目前按发起人的偏好和地点的基础推荐排序。同行的人答完后，按两人的偏好排序。':usingBaseline()?'基础推荐综合考虑参与难度和停留的灵活度。':(state.mode===2?'按两人的出游偏好排序。':'按'+names[state.mode]+'的出游偏好排序。');
  const manage='<button class="plain manage-entry" data-act="manage">管理候选</button>';
  const cards=listing==='main' ? '<p class="muted">'+note+'</p>'+filtered.map(routeCard).join('') : btn('add','添加自己的地点')+items(filtered);
  const empty=filtered.length?'':'<p class="muted">当前范围里没有候选，可在「管理候选」中恢复地点。</p>';
@@ -519,12 +534,13 @@ function bookmarks(){
 }
 function meter(label,val,color){
  let level=val===null?'待填写':rankLabel(val);
- if(label===names[0]&&hostPreset())level=val>0.5?'略高':'中等';
+ if(label===names[0]&&hostPreset())level=hostInterestLabel(val);
  return '<div class="meter"><span>'+label+'</span><span class="bar"><b style="width:'+Math.round((val??0)*100)+'%;background:'+color+'"></b></span><em>'+level+'</em></div>';
 }
 function fitReason(p,i){
  const a=state.answers[i];if(!valid(a))return '';
- if(i===0&&hostPreset())return '发起人对这里的兴趣'+(hostFavourites.has(p.id)?'略高':'为中等')+'。';
+ if(i===0&&lowerHostInterest(p))return '发起人对阅读和逛文创店的兴趣较低。';
+ if(i===0&&hostPreset())return '发起人的兴趣程度为'+hostInterestLabel(score(p,0))+'。';
  if(!explicit(a))return names[i]+'：目前都可接受，沿用基础推荐。';
  const fit=matches(p,a),yes=[],no=[];
  a.forEach((v,q)=>{if(v>=flexible)return;const text=questions[q][1][v];if(fit[q]===1)yes.push(text);else if(fit[q]===0)no.push(text)});
