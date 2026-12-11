@@ -105,6 +105,8 @@ dialog:not([open]),#shade[hidden]{display:none}
  .survey-options{margin:10px 0 2px;gap:6px}
  .survey-options button{grid-column:auto}
 }
+
+.modes [data-side]{width:auto;min-width:48px;padding:0 10px;font-size:15px;white-space:nowrap}
 </style></head>
 <body>
 <main id="atlas" aria-label="深港出游地图">
@@ -117,16 +119,15 @@ dialog:not([open]),#shade[hidden]{display:none}
   <header>
     <button class="atlas-mark" data-act="guide" aria-label="地图使用说明"><i data-icon="info"></i></button>
     <div class="modes glass" role="group" aria-label="推荐视图">
-      <button data-mode="0" aria-label="发起人的推荐"><i data-icon="person"></i></button>
-      <button data-mode="1" aria-label="同行人的推荐"><i data-icon="person"></i></button>
-      <button data-mode="2" aria-label="两人推荐"><i data-icon="people"></i></button>
+      <button data-side="mine" aria-label="我的推荐">我</button>
+      <button data-side="peer" aria-label="对面的推荐">对面</button>
     </div>
   </header>
   <button class="compass" data-act="home" aria-label="回到地图全景"><i data-icon="compass"></i></button>
   <div class="zoom glass"><button data-act="in" aria-label="放大地图"><i data-icon="plus"></i></button><button data-act="out" aria-label="缩小地图"><i data-icon="minus"></i></button></div>
   <nav class="dock glass" aria-label="地图工具">
     <button data-act="places" aria-label="查看精选地点与全部地点"><i data-icon="route"></i></button>
-    <button class="lit" data-act="quiz" aria-label="填写两人的偏好问卷"><i data-icon="sliders"></i></button>
+    <button class="lit" data-act="quiz" aria-label="修改我的答案"><i data-icon="sliders"></i></button>
     <button data-act="saved" aria-label="想去的地点"><i data-icon="bookmark"></i></button>
   </nav>
 </main>
@@ -257,6 +258,90 @@ function recommendation(p,answers){
 }
 function combineScores(a,b){return a+b===0?0:2*a*b/(a+b)}
 function rankLabel(value){return value>=.79?'优先考虑':value>=.65?'值得考虑':value>=.5?'备选':'按兴趣选'}
+</script><script>// Each entry link carries one private key in its fragment. An answer link carries
+// only that person's signed choices, so it can be forwarded without edit access.
+const publicProfiles=[
+ {x:'lIDIFQmZ3DioAjkksMMI65RK-udiKTsKxd9DoX68Vb0',y:'zQqSFPPKzaLAosaLULZqluSNpT24yEpDy_cPKBoEBbs'},
+ {x:'7Q03vcerPoEestI2N3RB2qVC9YQXEvo028w7EEY7-mo',y:'k0yWF-rZ4Il9YFOU4RceYjXq9DKW0fdqkgsworMfSBY'}
+];
+const publicMapUrl='https://jojenj.github.io/harbour-outing-map/';
+const pairPrefix='harbour-two-v1-';
+const ecAlgorithm={name:'ECDSA',namedCurve:'P-256'};
+const signatureAlgorithm={name:'ECDSA',hash:'SHA-256'};
+const asBytes=text=>new TextEncoder().encode('harbour-two-v1/'+text);
+const base64url=bytes=>btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const signatureBytes=text=>Uint8Array.from(atob(text.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+let editor=null,signingKey=null;
+const signedAnswers=[null,null];
+function readLocal(key){try{return localStorage.getItem(pairPrefix+key)}catch{return null}}
+function saveLocal(key,value){try{localStorage.setItem(pairPrefix+key,value);return true}catch{return false}}
+async function verifySignature(person,message,signature){
+ const jwk={kty:'EC',crv:'P-256',...publicProfiles[person]};
+ const key=await crypto.subtle.importKey('jwk',jwk,ecAlgorithm,false,['verify']);
+ return crypto.subtle.verify(signatureAlgorithm,key,signature,asBytes(message));
+}
+async function activateEntry(entry){
+ if(!/^[01]\.[A-Za-z0-9_-]{43}$/.test(entry||''))return false;
+ const [id,d]=entry.split('.'),person=Number(id);
+ try{
+  const jwk={kty:'EC',crv:'P-256',...publicProfiles[person],d};
+  const key=await crypto.subtle.importKey('jwk',jwk,ecAlgorithm,false,['sign']);
+  const proof=await crypto.subtle.sign(signatureAlgorithm,key,asBytes('entry'));
+  if(!await verifySignature(person,'entry',proof))return false;
+  editor=person;signingKey=key;
+  saveLocal('entry',entry);
+  try{sessionStorage.setItem(pairPrefix+'entry',entry)}catch{}
+  return true;
+ }catch{return false}
+}
+async function acceptAnswer(record){
+ if(!/^[01]\.\d{1,15}\.\d{3}\.[A-Za-z0-9_-]{86}$/.test(record||''))return 'invalid';
+ const [id,time,code,signature]=record.split('.');
+ const person=Number(id),stamp=Number(time),answers=Array.from(code,n=>Number(n)-1);
+ if(!valid(answers)||!Number.isSafeInteger(stamp))return 'invalid';
+ try{if(!await verifySignature(person,[id,time,code].join('.'),signatureBytes(signature)))return 'invalid'}catch{return 'invalid'}
+ // A saved newer copy also wins if verification overlapped another browser tab.
+ const prior=signedAnswers[person];
+ if(prior&&prior.stamp>=stamp)return prior.record===record?'current':'older';
+ signedAnswers[person]={record,stamp};
+ state.answers[person]=answers;
+ saveLocal('answer-'+person,record);
+ return 'updated';
+}
+async function loadProfiles(){
+ const hash=new URLSearchParams(location.hash.slice(1));
+ let cached=readLocal('entry');
+ try{cached=sessionStorage.getItem(pairPrefix+'entry')||cached}catch{}
+ const provided=hash.get('edit');
+ const activated=await activateEntry(provided||cached);
+ // Keep the participant's private link available in their own browser history.
+ // Shared answer URLs are always built separately from the public base URL.
+ await Promise.all([0,1].map(i=>acceptAnswer(readLocal('answer-'+i))));
+ if(activated){
+  try{
+   const draft=JSON.parse(readLocal('draft-'+editor));
+   if(Array.isArray(draft)&&draft.length===questions.length&&valid(draft.map(n=>n===-1?flexible:n)))state.drafts[editor]=draft;
+  }catch{}
+ }
+ if(provided&&!activated)return '这个填写链接无效，请重新打开自己的专属入口。';
+ if(!hash.has('answer'))return '';
+ const result=await acceptAnswer(hash.get('answer'));
+ if(result==='invalid')return '这份答案未通过验证，请对面重新发送。';
+ if(result==='older')return '已有更新的答案，已沿用最新一份。';
+ return result==='updated'?'已收到最新答案。':'已经是这份答案了。';
+}
+async function signMyAnswer(answers){
+ if(editor===null||!signingKey||!valid(answers))throw Error('entry');
+ const stamp=Math.max(Date.now(),(signedAnswers[editor]?.stamp||0)+1);
+ const message=[editor,stamp,answers.map(n=>n+1).join('')].join('.');
+ const sig=await crypto.subtle.sign(signatureAlgorithm,signingKey,asBytes(message));
+ const result=await acceptAnswer(message+'.'+base64url(sig));
+ if(result!=='updated'&&result!=='current')throw Error('save');
+}
+function myAnswerLink(){
+ const current=signedAnswers[editor];
+ return current?publicMapUrl+'#answer='+current.record:'';
+}
 </script><script>'use strict';
 const $=s=>document.querySelector(s);
 const symbols={
@@ -278,7 +363,7 @@ const symbols={
 };
 const icon=name=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="'+(['emblem','compass'].includes(name)?'.7':'1.5')+'" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+symbols[name]+'</svg>';
 document.querySelectorAll('[data-icon]').forEach(n=>n.innerHTML=icon(n.dataset.icon));
-const names=['发起人','同行的人','两人推荐'];
+const names=['我','对面','两人推荐'];
 const placeFields=[
  ['玩法',['看展读书','吃吃逛逛','亲近自然','探索老街']],
  ['看点',['拍下风景','发现小店','停下来细看']],
@@ -287,37 +372,25 @@ const placeFields=[
  ['时间弹性',['随时可走','适合慢慢逛','适合专程去']]
 ];
 const panel=$('#panel'),content=$('#content'),view=$('#viewport'),lights=$('#lights');
-const storageKey='harbour-night-atlas-v1';
-let state={answers:[null,null],drafts:[null,null],saved:[],custom:[],excluded:[],mode:2};
-try{Object.assign(state,JSON.parse(localStorage.getItem(storageKey)||'{}'))}catch{}
+const storageKey='harbour-two-map-v1';
+const state={answers:[[flexible,flexible,flexible],null],drafts:[null,null],saved:[],custom:[],excluded:[],mode:2};
+function mapSettings(){return {saved:state.saved,custom:state.custom,excluded:state.excluded}}
+try{
+ const legacyKey='harbour-night-atlas-v1';
+ const savedMap=localStorage.getItem(storageKey),source=JSON.parse(savedMap||localStorage.getItem(legacyKey)||'{}');
+ for(const field of ['saved','custom','excluded'])if(Array.isArray(source[field]))state[field]=source[field];
+ if(!savedMap&&!source.splitHarbourPlaces){
+  for(const ids of [state.saved,state.excluded])if(ids.includes('hkmoa')&&!ids.includes('p23'))ids.push('p23');
+ }
+ localStorage.setItem(storageKey,JSON.stringify(mapSettings()));
+ localStorage.removeItem(legacyKey);
+}catch{}
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-// Earlier answers describe a different questionnaire. Carry over the directly
-// comparable atmosphere answer and let each person answer the two new questions.
-const isLegacy=a=>Array.isArray(a)&&a.length===6;
-for(let i=0;i<2;i++){
- const prior=state.drafts[i]||state.answers[i];
- if(isLegacy(prior)){
-  state.drafts[i]=[-1,[0,1,2].includes(prior[3])?prior[3]:-1,-1];
-  state.answers[i]=null;
- }
-}
-// The former paired entry now has two independently selectable places.
-if(!state.splitHarbourPlaces){
- for(const ids of [state.saved,state.excluded]){
-  if(ids.includes('hkmoa')&&!ids.includes('p23'))ids.push('p23');
- }
- state.splitHarbourPlaces=true;
-}
 const planIds=new Set(plans.map(p=>p.id));
-if(!state.hostPresetVersion){
- state.answers[0]=[flexible,flexible,flexible];
- state.drafts[0]=null;
- state.hostPresetVersion=1;
-}
 const catalog=()=>[...plans,...basePlaces.filter(p=>!planIds.has(p.id)),...state.custom];
 const places=()=>catalog().filter(p=>!state.excluded.includes(p.id));
 const find=id=>places().find(p=>p.id===id);
-function persist(){try{localStorage.setItem(storageKey,JSON.stringify(state))}catch{$('#live').textContent='此浏览器本次可用，关闭后可能无法保存。'}}
+function persist(){try{localStorage.setItem(storageKey,JSON.stringify(mapSettings()))}catch{$('#live').textContent='此浏览器本次可用，关闭后可能无法保存。'}}
 const explicit=a=>valid(a)&&a.some(v=>v!==flexible&&v!==unsure);
 const hostPreset=()=>valid(state.answers[0])&&!explicit(state.answers[0]);
 const hostFavourites=new Set(['p19','banana','attic']);
@@ -354,13 +427,13 @@ function usingBaseline(){
  return !explicit(state.answers[1]);
 }
 function updateMode(id){
- state.mode=id;persist();document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode==id));render();
+ state.mode=id;document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',id===2||Number(b.dataset.mode)===id));render();
 }
 let cx=550,cy=420,zoom=1,unit=1,width=0,height=0;
 const project=p=>[(p.lon-113.65)*1000,(22.91-p.lat)*1030];
 const sx=x=>(x-cx)*unit*zoom+width/2,sy=y=>(y-cy)*unit*zoom+height/2;
 let listing='main';
-let picking=false,chosen='',activeFilter='全部',questioner=0,step=0,draft=[],placePoint=null;
+let picking=false,chosen='',activeFilter='全部',step=0,draft=[],placePoint=null,savingAnswer=false;
 function render(){
  width=view.clientWidth;height=view.clientHeight;
  const preview=panel.dataset.screen==='survey'&&view.clientHeight<$('#atlas').clientHeight;
@@ -493,7 +566,7 @@ function directory(){
  const filtered=pool.filter(p=>activeFilter==='全部'||p.city===activeFilter).sort((a,b)=>current(b)-current(a));
  const tabs='<div class="list-tabs">'+[['main','精选地点'],['all','全部地点']].map(([id,n])=>'<button data-listing="'+id+'" aria-pressed="'+(listing===id)+'">'+n+'</button>').join('')+'</div>';
  const cities='<div class="segments">'+['全部','深圳','香港'].map(s=>'<button class="'+(activeFilter===s?'selected':'')+'" data-filter="'+s+'">'+s+'</button>').join('')+'</div>';
- const note=state.mode===2&&awaitingGuest()?'目前按发起人的偏好和地点的基础推荐排序。同行的人答完后，按两人的偏好排序。':usingBaseline()?'基础推荐综合考虑参与难度和停留的灵活度。':(state.mode===2?'按两人的出游偏好排序。':'按'+names[state.mode]+'的出游偏好排序。');
+ const note=state.mode===2&&awaitingGuest()?'目前只有一份偏好，收到另一份答案后会更新排序。':usingBaseline()?'基础推荐综合考虑参与难度和停留的灵活度。':(state.mode===2?'按两人的出游偏好排序。':'按'+names[state.mode]+'的出游偏好排序。');
  const manage='<button class="plain manage-entry" data-act="manage">管理候选</button>';
  const cards=listing==='main' ? '<p class="muted">'+note+'</p>'+filtered.map(routeCard).join('') : btn('add','添加自己的地点')+items(filtered);
  const empty=filtered.length?'':'<p class="muted">当前范围里没有候选，可在「管理候选」中恢复地点。</p>';
@@ -530,7 +603,7 @@ function manageCandidates(restore=false,notice=''){
 }
 function bookmarks(){
  const ps=places().filter(p=>state.saved.includes(p.id));ps.sort((a,b)=>(current(b)??0)-(current(a)??0));
- show('想去的地方','两人共用的清单',ps.length?items(ps):'<p>点开地图上的地点，选「加入想去」，这里就会留下你们挑中的地方。</p>'+btn('places','从地点中挑选',true));
+ show('想去的地方','这部手机的收藏',ps.length?items(ps):'<p>点开地图上的地点，选「加入想去」，就能在这里找到。</p>'+btn('places','从地点中挑选',true));
 }
 function meter(label,val,color){
  let level=val===null?'待填写':rankLabel(val);
@@ -539,8 +612,8 @@ function meter(label,val,color){
 }
 function fitReason(p,i){
  const a=state.answers[i];if(!valid(a))return '';
- if(i===0&&lowerHostInterest(p))return '发起人对阅读和逛文创店的兴趣较低。';
- if(i===0&&hostPreset())return '发起人的兴趣程度为'+hostInterestLabel(score(p,0))+'。';
+ if(i===0&&lowerHostInterest(p))return names[i]+'对阅读和逛文创店的兴趣较低。';
+ if(i===0&&hostPreset())return names[i]+'的兴趣程度为'+hostInterestLabel(score(p,0))+'。';
  if(!explicit(a))return names[i]+'：目前都可接受，沿用基础推荐。';
  const fit=matches(p,a),yes=[],no=[];
  a.forEach((v,q)=>{if(v>=flexible)return;const text=questions[q][1][v];if(fit[q]===1)yes.push(text);else if(fit[q]===0)no.push(text)});
@@ -556,42 +629,71 @@ function detail(id){
  content.insertAdjacentHTML('afterbegin','<div class="detail-copy">'+copyButton(p)+'</div>');
 }
 function guide(){
- show('深港出游地图','使用说明','<p>点地图上的光点看地点。几个地点挨得近时，光点显示其中较高的推荐程度，放大后可以分别查看。</p><h2>先看哪些地点？</h2><p>左下方的地点清单包含深圳、香港各五个精选地点。基础推荐综合考虑参与难度和停留的灵活度。</p><h2>怎么看两个人的选择？</h2><p>发起人的偏好已经填好。同行的人答完三题，即可比较两人都喜欢的地点。右上角可以切换两个人各自的视图。光点越亮，当前推荐程度越高。</p><p class="muted">「都可以」和「还没想好」都不影响该题的排序。双方都填写后，两人排序会更多照顾推荐程度较低的一方。答案和收藏存在本机，三位偏好码可在另一部手机导入。</p><p class="muted">底图参考 DataV.GeoAtlas 深港行政区数据，地点位置为示意。</p>'+btn('places','看精选地点',true));
+ show('深港出游地图','使用说明','<p>光点越亮，地点越符合当前偏好。点光点可以看地点，放大地图可以分开看相邻的地点。</p><h2>比较两人的选择</h2><p>右上角默认同时选中「我」和「对面」。点一个名字，只看这个人的推荐。再点一次，回到两人推荐。</p><h2>修改自己的答案</h2><p>用自己的填写链接打开地图。底部的问卷按钮可以随时重填三题。改好后复制答案链接，发给对面。对面打开后，两人的推荐就会更新。</p><p class="muted">「都可以」和「还没想好」都会跳过该题的偏好。收藏和候选清单保存在这部手机上。</p><p class="muted">底图参考 DataV.GeoAtlas 深港行政区数据，地点位置为示意。</p>'+btn('places','看精选地点',true));
 }
-function choosePerson(){
- show('填写出游偏好','每人三个问题','<p class="muted">发起人的偏好已填写。可以修改自己的选择，也可以用偏好码导入。</p>'+names.slice(0,2).map((n,i)=>'<button class="item" data-person="'+i+'"><i class="profile-icon">'+icon('person')+'</i><span>'+n+'<small>'+(valid(state.answers[i])?'已填写 · 点击修改':state.drafts[i]?'继续填写':'开始填写')+'</small></span></button>').join(''));
+function startQuiz(notice=''){
+ if(editor===null){entryRequired();return}
+ draft=(state.drafts[editor]||state.answers[editor]||[-1,-1,-1]).slice();
+ const missing=draft.indexOf(-1);step=missing<0?0:missing;quizPage(notice);
 }
-function startQuiz(i){
- questioner=i;draft=(state.drafts[i]||state.answers[i]||[-1,-1,-1]).slice();
- const missing=draft.indexOf(-1);step=missing<0?0:missing;quizPage();
+function entryRequired(message=''){
+ show('用自己的链接填写','我的问卷',(message?'<p>'+esc(message)+'</p>':'')+'<p>你们各有一个专属填写链接。用自己的链接打开，就可以填写或修改三道题。</p>'+btn('done','先看地图',true));
 }
-function openEntrySurvey(){
- startQuiz(1);
-}
-function quizPage(){
+function quizPage(notice=''){
  const options=questions[step][1].map((text,id)=>[id,text]).concat([[flexible,'都可以'],[unsure,'还没想好']]);
  const buttons=options.map(([id,text])=>'<button data-q="'+step+'" data-val="'+id+'" aria-pressed="'+(draft[step]===id)+'" class="'+(draft[step]===id?'selected ':'')+(id>=flexible?'neutral':'')+'">'+text+'</button>').join('');
- const skipLabel=state.answers.every(valid)?'沿用答案看地图':'先看地图';
- show(questions[step][0],'出游偏好 · '+names[questioner]+' · '+(step+1)+' / 3','<div class="steps">'+questions.map((_,i)=>'<span class="'+(i<=step?'done':'')+'"></span>').join('')+'</div><div class="options survey-options">'+buttons+'</div><div class="survey-foot"><button data-act="prev">'+(step?'上一题':'换人填写')+'</button>'+(step===0?'<button data-act="import">输入偏好码</button>':'')+'<button data-act="done">'+skipLabel+'</button></div>','survey');
+ const back=step?'<button data-act="prev">上一题</button>':'';
+ const share=step===0&&signedAnswers[editor]?'<button data-act="shareAnswer">分享已存答案</button>':'';
+ show(questions[step][0],'我的问卷 · '+(step+1)+' / 3',(notice?'<p class="muted" role="status">'+esc(notice)+'</p>':'')+'<div class="steps">'+questions.map((_,i)=>'<span class="'+(i<=step?'done':'')+'"></span>').join('')+'</div><div class="options survey-options">'+buttons+'</div><div class="survey-foot">'+back+share+'<button data-act="done">先看地图</button></div>','survey');
 }
-function finishQuiz(){
- if(!valid(draft)){step=draft.indexOf(-1);quizPage();return}
- state.answers[questioner]=draft.slice();state.drafts[questioner]=null;const full=state.answers.every(valid);
- updateMode(full?2:questioner);
- const all=places(),routes=all.filter(p=>planIds.has(p.id));
- const best=(routes.length?routes:all).sort((a,b)=>current(b)-current(a)).slice(0,2);
- const suggestions=routes.length?best.map(routeCard).join(''):items(best);
+function results(notice=''){
+ const full=state.answers.every(valid);
+ const all=places(),featured=all.filter(p=>planIds.has(p.id));
+ const best=(featured.length?featured:all).sort((a,b)=>current(b)-current(a)).slice(0,2);
+ const suggestions=featured.length?best.map(routeCard).join(''):items(best);
  const empty=best.length?'':'<p>候选清单是空的。恢复几个地点，就能继续比较。</p>'+btn('restore','恢复地点');
- show(full?'两人的推荐':'我的推荐',usingBaseline()?'基础推荐':names[state.mode]+' · 推荐结果','<div class="result-actions">'+btn('done','查看推荐地图',true)+btn('other',full?'调整另一人的偏好':'另一人填写')+'</div>'+suggestions+empty+'<p class="muted">'+names[questioner]+'的偏好码是 <strong>'+draft.map(v=>v+1).join('')+'</strong>。在另一部手机选择对应的人后输入即可。</p><button class="plain" data-act="places">比较精选地点</button><button class="plain manage-result" data-act="manage">管理候选</button>');
+ show(full?'两人的推荐':'我的推荐',notice||'我的答案已保存','<div class="result-actions">'+btn('done','查看地图',true)+btn('quiz','修改我的答案')+'</div>'+suggestions+empty+(myAnswerLink()?'<p>'+btn('shareAnswer','把我的答案发给对面')+'</p>':'')+'<button class="plain" data-act="places">比较精选地点</button>');
 }
-function importForm(){
- show('输入偏好码',names[questioner],'<form id="codeform"><label for="code">输入对方完成问卷后的三位数字</label><p><input id="code" class="formline" inputmode="numeric" maxlength="6" autocomplete="off" required></p><p class="muted" id="codeerr" aria-live="polite">旧版六位码可以沿用环境偏好，其余两题需重新选择。</p><button class="action primary">继续</button></form>');
- $('#codeform').onsubmit=e=>{e.preventDefault();const digits=$('#code').value.trim(),a=[...digits].map(v=>Number(v)-1);
-  if(/^\d{6}$/.test(digits)&&a.every((v,i)=>v>=0&&v<(i===0?4:3))){
-    draft=[-1,a[3],-1];state.drafts[questioner]=draft.slice();persist();step=0;quizPage();return
+async function finishQuiz(){
+ if(editor===null||savingAnswer||!valid(draft))return;
+ savingAnswer=true;
+ content.querySelectorAll('button').forEach(b=>b.disabled=true);
+ try{
+  await signMyAnswer(draft.slice());
+  state.drafts[editor]=null;saveLocal('draft-'+editor,'null');
+  updateMode(state.answers.every(valid)?2:editor);results();
+ }catch{
+  show('答案暂未保存','我的问卷','<p>已保留你的选择，可以再试一次。</p>'+btn('retryAnswer','重新保存',true)+btn('quiz','返回问卷'));
+ }finally{savingAnswer=false}
+}
+async function shareAnswer(){
+ const url=myAnswerLink();
+ if(!url)return;
+ let copied=false;
+ try{await navigator.clipboard.writeText(url);copied=true}catch{}
+ show(copied?'答案链接已复制':'分享我的答案','我的问卷','<p>把这条链接发给对面。打开后，对面手机上的推荐会按你的这份答案更新。</p><label class="manual-copy">答案链接<input id="answer-url" readonly></label>'+btn('done','回到地图',true));
+ const field=$('#answer-url');field.value=url;field.onclick=()=>field.select();
+ if(!copied){field.focus();field.select()}
+}
+async function initialiseProfiles(){
+ const notice=await loadProfiles();
+ const incoming=new URLSearchParams(location.hash.slice(1)).get('answer');
+ const viewer=editor??(incoming?.startsWith('1.')?0:1);
+ names[viewer]='我';names[1-viewer]='对面';
+ document.querySelectorAll('[data-side]').forEach(b=>{
+  const index=b.dataset.side==='mine'?viewer:1-viewer;
+  b.dataset.mode=index;b.textContent=names[index];b.setAttribute('aria-label',names[index]+'的推荐');
+ });
+ home();updateMode(2);
+ if(notice){
+  if(editor===null){entryRequired(notice);return}
+  if(incoming){
+   if(!signedAnswers[editor])startQuiz(notice);
+   else results(notice);
+   return;
   }
-  if(!valid(a)){$('#codeerr').textContent='请核对偏好码。';return}draft=a;finishQuiz();
- };
+ }
+ if(editor===null)entryRequired();else startQuiz();
 }
 function beginPick(){
  closePanel();picking=true;const p=document.createElement('div');p.className='prompt';p.innerHTML='轻点地图选位置 <button data-act="cancelPick">取消</button>';$('#atlas').append(p);
@@ -603,12 +705,12 @@ function customForm(){
  state.custom.push({id,name,area:'自选地点',city:$('#city').value,lon:113.65+placePoint[0]/1000,lat:22.91-placePoint[1]/1030,desc:'你们在地图上标记的去处。',tags:placeFields[0][1][traits[0]]+' · '+placeFields[3][1][traits[3]],traits});state.saved.push(id);persist();render();detail(id)};
 }
 const actions={
- guide,quiz:choosePerson,places:()=>{listing='main';directory()},saved:bookmarks,home,close:closePanel,done:closePanel,
+ guide,quiz:startQuiz,retryAnswer:finishQuiz,shareAnswer,places:()=>{listing='main';directory()},saved:bookmarks,home,close:closePanel,done:closePanel,
  manage:()=>manageCandidates(),restore:()=>manageCandidates(true),backToList:directory,
- in:()=>zoomAt(zoom*1.55),out:()=>zoomAt(zoom/1.55),add:beginPick,cancelPick:endPick,import:importForm,
+ in:()=>zoomAt(zoom*1.55),out:()=>zoomAt(zoom/1.55),add:beginPick,cancelPick:endPick,
  save:()=>{state.saved=state.saved.includes(chosen)?state.saved.filter(id=>id!==chosen):[...state.saved,chosen];persist();detail(chosen);render()},
  locate:()=>{const p=find(chosen);[cx,cy]=project(p);zoom=6;closePanel()},
- prev:()=>{if(step>0){step--;quizPage()}else choosePerson()},other:()=>startQuiz(1-questioner)
+ prev:()=>{if(editor!==null&&step>0){step--;quizPage()}}
 };
 document.addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b||b.disabled)return;const d=b.dataset;
@@ -616,10 +718,10 @@ document.addEventListener('click',e=>{
  if(d.act)actions[d.act]?.();
  else if(d.copyPlace)copyPlace(b);
  else if(d.manageMode)manageCandidates(d.manageMode==='restore');
- else if(d.mode!==undefined){updateMode(+d.mode);$('#live').textContent=names[state.mode]+'，'+(usingBaseline()?'基础推荐':'偏好推荐')}
+ else if(d.mode!==undefined){updateMode(state.mode===Number(d.mode)?2:Number(d.mode));$('#live').textContent=names[state.mode]+'，'+(usingBaseline()?'基础推荐':'偏好推荐')}
  else if(d.listing){listing=d.listing;directory()}
-else if(d.filter){activeFilter=d.filter;directory()}else if(d.place)detail(d.place);else if(d.person!==undefined)startQuiz(+d.person);
- else if(d.q!==undefined){draft[step]=+d.val;state.drafts[questioner]=draft.slice();persist();if(step===2)finishQuiz();else{step++;quizPage()}}
+else if(d.filter){activeFilter=d.filter;directory()}else if(d.place)detail(d.place);
+ else if(d.q!==undefined&&editor!==null&&!savingAnswer&&Number(d.q)===step){draft[step]=+d.val;state.drafts[editor]=draft.slice();saveLocal('draft-'+editor,JSON.stringify(draft));if(step===2)finishQuiz();else{step++;quizPage()}}
 });
 
 panel.addEventListener('click',e=>{if(e.target===panel){const r=panel.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closePanel()}});
@@ -628,5 +730,11 @@ $('#shade').addEventListener('click',closePanel);
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&picking)endPick()});
 window.addEventListener('resize',syncPanelLayout);
 if('ResizeObserver' in window)new ResizeObserver(syncPanelLayout).observe(panel);
-home();updateMode(state.mode);openEntrySurvey();
+window.addEventListener('hashchange',()=>location.reload());
+window.addEventListener('storage',async event=>{
+ if(event.key?.startsWith(pairPrefix+'answer-')&&event.newValue){
+  if(await acceptAnswer(event.newValue)==='updated')render();
+ }
+});
+home();initialiseProfiles().catch(()=>entryRequired('请在手机浏览器中重新打开自己的填写链接。'));
 </script></body></html>
